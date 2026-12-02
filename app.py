@@ -3289,6 +3289,54 @@ def update_mbu_entries(changes, by):
     return saved
 
 
+def _iso_to_date(v):
+    """'YYYY-MM-DD' (as stored in mbu_camps) -> date, or None when blank/invalid."""
+    try:
+        return date.fromisoformat(str(v).strip()[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def update_mbu_camp_date(cid, start, end, by):
+    """Admin only: change the date (or date range) of one MBU camp. Returns (ok, message).
+
+    The admin check is repeated here, not left to the button that calls it. dedupe_key
+    contains the date, so it is rebuilt in the same format the sheet parser uses;
+    otherwise re-uploading the sheet would not recognise the camp and would add it again.
+    Station ID, transactions and remarks are not touched.
+    """
+    if not is_admin():  # server-side guard
+        return False, "Only the admin can change a camp date."
+    if start is None:
+        return False, "Camp date is required."
+    if end is not None and end == start:
+        end = None
+    if end is not None and end < start:
+        return False, "End date cannot be before the start date."
+    con = connect()
+    try:
+        row = con.execute("SELECT division, location, camp_date, camp_end_date FROM mbu_camps WHERE id=?",
+                          (cid,)).fetchone()
+        if row is None:
+            return False, "Camp row not found."
+        d, d_end = start.isoformat(), (end.isoformat() if end else None)
+        key = (f"{d}|{_nk(row['division'])}|{_nk(row['location'])}" if d_end is None
+               else f"{d}~{d_end}|{_nk(row['division'])}|{_nk(row['location'])}")
+        try:
+            con.execute("UPDATE mbu_camps SET camp_date=?, camp_end_date=?, dedupe_key=? WHERE id=?",
+                        (d, d_end, key, cid))
+            con.commit()
+        except sqlite3.IntegrityError:
+            return False, ("A camp with the same Division, Location and date already exists, "
+                           "so this date cannot be used.")
+        old = _camp_date_text(row["camp_date"], row["camp_end_date"])
+    finally:
+        con.close()
+    audit("mbu_camp.date_change", f"#{cid} {row['division']} / {row['location']}: {old} -> {_camp_date_text(d, d_end)}")
+    kv_sync.request_backup()
+    return True, f"Camp date changed from {old} to {_camp_date_text(d, d_end)}."
+
+
 def _months_touched(start, end):
     """Every 'YYYY-MM' a camp covers: one for a one-day camp, several for a range that crosses a month."""
     try:
@@ -3442,7 +3490,7 @@ def mbu_camps_section():
     if editable.empty:
         st.info("No camps to fill for the selected filters.")
     else:
-        st.caption("Division, District, Camp Location and Camp Date are fixed. Fill Station ID (mandatory for camps from the newly uploaded sheet), Number of "
+        st.caption("Division, District, Camp Location and Camp Date are fixed here (only the admin can change a Camp Date, in the 'Edit camp date' section below). Fill Station ID (mandatory for camps from the newly uploaded sheet), Number of "
                    "Transactions and Remarks, then click Save entries; such a row without a Station ID is not saved. "
                    "If Number of Transactions is 0, choose the reason in Remarks "
                    "(" + ", ".join(_ZERO_REASONS) + "); no other remark is accepted for a 0-transaction camp.")
@@ -3542,9 +3590,29 @@ def mbu_camps_section():
         excel_download(summ_out, "MBU Summary", "mbu_camp_division_summary.xlsx", "Download Excel")
 
     if is_admin() and len(pool):
+        opts = {f"{r['_camp_text']} - {r['location']} ({r['division']}) #{r['id']}": r["id"]
+                for _, r in pool.iterrows()}
+        with st.expander("Edit camp date (admin)"):
+            st.caption("Only the date of the camp changes. Station ID, transactions and remarks stay as they are. "
+                       "If you later re-upload an old sheet that still has the old date, that camp will be added again.")
+            pick_d = st.selectbox("Select camp", list(opts), key="mbu_date_pick")
+            cid_d = int(opts[pick_d])
+            cur = pool[pool["id"] == cid_d].iloc[0]
+            cur_start, cur_end = _iso_to_date(cur["camp_date"]), _iso_to_date(cur["camp_end_date"])
+            multi = st.checkbox("Camp runs for more than one day", value=cur_end is not None,
+                                key=f"mbu_date_multi_{cid_d}")
+            c1, c2 = st.columns(2)
+            n_start = c1.date_input("Start date" if multi else "Camp date", value=cur_start,
+                                    format="DD-MM-YYYY", key=f"mbu_date_start_{cid_d}")
+            n_end = (c2.date_input("End date", value=cur_end or cur_start, format="DD-MM-YYYY",
+                                   key=f"mbu_date_end_{cid_d}") if multi else None)
+            if st.button("Save camp date", key="mbu_date_btn", type="primary"):
+                ok, msg = update_mbu_camp_date(cid_d, n_start, n_end, st.session_state["user"]["username"])
+                if ok:
+                    flash(msg)
+                else:
+                    st.error(msg)
         with st.expander("Delete a single MBU camp row (admin)"):
-            opts = {f"{r['_camp_text']} - {r['location']} ({r['division']}) #{r['id']}": r["id"]
-                    for _, r in pool.iterrows()}
             pick = st.selectbox("Select camp", list(opts), key="mbu_del_row_pick")
             ok = st.checkbox("I confirm: delete this camp row", key=f"mbu_del_row_ok_{opts[pick]}")
             if st.button("Delete this camp", disabled=not ok, key="mbu_del_row_btn"):
